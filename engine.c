@@ -47,7 +47,7 @@ static void ring_pop(float *out, size_t n) {
     }
 }
 
-/* Where looper logic will live later: in/out are interleaved float frames. */
+/* Where loop logic will live later: in/out are interleaved float frames. */
 static void process(float *buf, size_t frames) {
     float p = 0;
     for (size_t i = 0; i < frames * CH; i++) { float a = fabsf(buf[i]); if (a > p) p = a; }
