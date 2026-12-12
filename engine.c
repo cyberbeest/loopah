@@ -144,8 +144,9 @@ static bool connect_stream(pa_stream **sp, bool record, const char *dev, int lat
     pa_stream *s = pa_stream_new(ctx, record ? "Loopah in" : "Loopah out", &ss, NULL);
     pa_stream_set_state_callback(s, stream_state_cb, NULL);
     size_t bytes = pa_usec_to_bytes((pa_usec_t)lat_ms * 1000, &ss);
+    /* record: ms is the fragment (capture chunk) size; playback: ms is the buffer length */
     pa_buffer_attr ba = { .maxlength = (uint32_t)-1, .tlength = (uint32_t)bytes, .prebuf = 0,
-                          .minreq = (uint32_t)(bytes / 4), .fragsize = (uint32_t)(bytes / 2) };
+                          .minreq = (uint32_t)(bytes / 4), .fragsize = (uint32_t)bytes };
     pa_stream_flags_t fl = PA_STREAM_ADJUST_LATENCY | PA_STREAM_INTERPOLATE_TIMING |
                            PA_STREAM_AUTO_TIMING_UPDATE;
     if (record) { pa_stream_set_read_callback(s, read_cb, NULL);  pa_stream_connect_record(s, dev, &ba, fl); }
@@ -162,15 +163,15 @@ static bool connect_stream(pa_stream **sp, bool record, const char *dev, int lat
     *sp = s; return true;
 }
 
-bool engine_start(const char *source, const char *sink, int lat_ms, char *err, int errlen) {
+bool engine_start(const char *source, const char *sink, int out_ms, int in_ms, int prime_ms, char *err, int errlen) {
     if (running) return true;
     if (!ensure_ctx(err, errlen)) return false;
     pa_threaded_mainloop_lock(ml);
     rpos = wpos = fill = 0; primed = false; atomic_store(&underruns, 0);
-    target_frames = (size_t)lat_ms * RATE / 1000; if (target_frames > RING_FRAMES / 4) target_frames = RING_FRAMES / 4;
-    max_frames = target_frames * 3; atomic_store(&peak, 0); atomic_store(&cur_lat_ms, 0);
-    bool ok = connect_stream(&rec, true, source, lat_ms, err, errlen) &&
-              connect_stream(&play, false, sink, lat_ms, err, errlen);
+    target_frames = (size_t)prime_ms * RATE / 1000; if (target_frames > RING_FRAMES / 4) target_frames = RING_FRAMES / 4;
+    max_frames = target_frames * 3 + RATE / 50; atomic_store(&peak, 0); atomic_store(&cur_lat_ms, 0);
+    bool ok = connect_stream(&rec, true, source, in_ms, err, errlen) &&
+              connect_stream(&play, false, sink, out_ms, err, errlen);
     if (!ok) {
         if (rec)  { pa_stream_disconnect(rec);  pa_stream_unref(rec);  rec = NULL; }
         if (play) { pa_stream_disconnect(play); pa_stream_unref(play); play = NULL; }

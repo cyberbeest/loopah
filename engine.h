@@ -9,7 +9,8 @@ int  engine_list_sources(DevInfo *out, int max);
 int  engine_list_sinks(DevInfo *out, int max);
 
 /* Start passing input to output. Returns true on success, else fills err. */
-bool engine_start(const char *source, const char *sink, int latency_ms, char *err, int errlen);
+/* out_ms: playback buffer, in_ms: capture chunk, prime_ms: audio buffered before output starts */
+bool engine_start(const char *source, const char *sink, int out_ms, int in_ms, int prime_ms, char *err, int errlen);
 void engine_stop(void);
 bool engine_running(void);
 float engine_peak(void);          /* input peak since last call, 0..1 */
