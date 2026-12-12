@@ -4,6 +4,9 @@
 #include "engine.h"
 #include "recorder.h"
 #include <pulse/pulseaudio.h>
+#include <opusfile.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +28,27 @@ static _Atomic double cur_lat_ms;
 static _Atomic int underruns;
 static size_t target_frames, max_frames;
 static bool primed;
+static bool monitor_on;                 /* input is passed to the output (protected by the mainloop lock) */
+static _Atomic bool transport_on;       /* the tracks are playing */
+static bool preview_on;                 /* a clip is being previewed (protected by the mainloop lock) */
+
+/* Preview: a thread decodes a clip from disk into a small ring; the output callback
+ * mixes it in. Nothing is held in memory, so clips of any length work. */
+#define PREV_FRAMES (RATE * 2)
+static float prev_ring[PREV_FRAMES * CH];
+static _Atomic uint64_t prev_wr, prev_rd;
+static _Atomic bool prev_run;
+static pthread_t prev_th;
+static bool prev_th_on;
+static char prev_path[512];
+
+/* Tracks: each holds a loop (interleaved stereo float). The GUI thread builds a buffer and
+ * swaps it in under the mainloop lock; the callbacks run under the same lock, so a swap never
+ * overlaps a read and the old buffer can be freed right away. */
+typedef struct { float *pcm; size_t frames, pos; _Atomic float vol; _Atomic bool mute; } Track;
+static Track tracks[ENGINE_MAX_TRACKS] = {
+    [0 ... ENGINE_MAX_TRACKS - 1] = { .vol = 1.0f }
+};
 
 static float ring[RING_FRAMES * CH];
 static size_t rpos, wpos, fill; /* in frames */
@@ -85,10 +109,37 @@ static void read_cb(pa_stream *s, size_t nbytes, void *u) {
         if (data) {
             recorder_push(data, (int)(len / FRAME));
             analyse(data, len / FRAME);
-            if (play) ring_push(data, len / FRAME);
+            if (play && monitor_on) ring_push(data, len / FRAME);
         }
         pa_stream_drop(s);
     }
+}
+
+/* Adds every track's loop to the output; positions advance even when muted so tracks stay in sync. */
+static void mix_tracks(float *out, size_t frames) {
+    for (int t = 0; t < ENGINE_MAX_TRACKS; t++) {
+        Track *k = &tracks[t];
+        if (!k->pcm || !k->frames) continue;
+        float v = atomic_load(&k->mute) ? 0.0f : atomic_load(&k->vol);
+        size_t pos = k->pos;
+        for (size_t i = 0; i < frames; i++) {
+            out[i * CH]     += k->pcm[pos * CH] * v;
+            out[i * CH + 1] += k->pcm[pos * CH + 1] * v;
+            if (++pos == k->frames) pos = 0;
+        }
+        k->pos = pos;
+    }
+}
+
+static void mix_preview(float *out, size_t frames) {
+    uint64_t rd = atomic_load(&prev_rd), wr = atomic_load(&prev_wr);
+    size_t avail = (size_t)(wr - rd);
+    if (avail > frames) avail = frames;
+    for (size_t i = 0; i < avail; i++) {
+        out[i * CH]     += prev_ring[((rd + i) % PREV_FRAMES) * CH];
+        out[i * CH + 1] += prev_ring[((rd + i) % PREV_FRAMES) * CH + 1];
+    }
+    atomic_store(&prev_rd, rd + avail);
 }
 
 static void write_cb(pa_stream *s, size_t nbytes, void *u) {
@@ -96,9 +147,13 @@ static void write_cb(pa_stream *s, size_t nbytes, void *u) {
     void *buf; size_t len = nbytes;
     if (pa_stream_begin_write(s, &buf, &len) < 0 || !len) return;
     size_t frames = len / FRAME;
-    if (!primed && fill >= target_frames) primed = true;
-    if (primed && fill < frames) { primed = false; atomic_fetch_add(&underruns, 1); }
-    if (primed) ring_pop(buf, frames); else memset(buf, 0, frames * FRAME);
+    if (monitor_on) {
+        if (!primed && fill >= target_frames) primed = true;
+        if (primed && fill < frames) { primed = false; atomic_fetch_add(&underruns, 1); }
+        if (primed) ring_pop(buf, frames); else memset(buf, 0, frames * FRAME);
+    } else memset(buf, 0, frames * FRAME);
+    if (atomic_load(&transport_on)) mix_tracks(buf, frames);
+    if (preview_on) mix_preview(buf, frames);
     pa_stream_write(s, buf, frames * FRAME, NULL, 0, PA_SEEK_RELATIVE);
     pa_usec_t l1 = 0, l2 = 0; int neg;
     if (rec && play && !pa_stream_get_latency(rec, &l1, &neg) && !pa_stream_get_latency(play, &l2, &neg))
@@ -251,10 +306,9 @@ void engine_input_stop(void) {
 }
 bool engine_input_running(void) { return rec != NULL; }
 
-bool engine_monitor_start(const char *sink, int out_ms, int prime_ms, char *err, int errlen) {
+/* The output stream carries the monitor and the tracks; it is open while either is on. */
+static bool output_open_locked(const char *sink, int out_ms, int prime_ms, char *err, int errlen) {
     if (play) return true;
-    if (!rec) { snprintf(err, errlen, "No input running"); return false; }
-    pa_threaded_mainloop_lock(ml);
     rpos = wpos = fill = 0; primed = false; atomic_store(&underruns, 0); atomic_store(&cur_lat_ms, 0);
     target_frames = (size_t)prime_ms * RATE / 1000;
     if (target_frames > RING_FRAMES / 4) target_frames = RING_FRAMES / 4;
@@ -262,17 +316,127 @@ bool engine_monitor_start(const char *sink, int out_ms, int prime_ms, char *err,
     pa_stream *s = NULL;
     bool ok = connect_stream(&s, false, sink, out_ms, err, errlen);
     if (ok) play = s;
+    return ok;
+}
+
+static void output_close_locked(void);
+static void output_close_if_idle_locked(void) {
+    if (!monitor_on && !atomic_load(&transport_on) && !preview_on) output_close_locked();
+}
+
+static void output_close_locked(void) {
+    if (!play) return;
+    pa_stream_disconnect(play); pa_stream_unref(play); play = NULL;
+}
+
+bool engine_monitor_start(const char *sink, int out_ms, int prime_ms, char *err, int errlen) {
+    if (monitor_on) return true;
+    if (!rec) { snprintf(err, errlen, "No input running"); return false; }
+    pa_threaded_mainloop_lock(ml);
+    bool ok = output_open_locked(sink, out_ms, prime_ms, err, errlen);
+    if (ok) { rpos = wpos = fill = 0; primed = false; monitor_on = true; }
     pa_threaded_mainloop_unlock(ml);
     return ok;
 }
 
 void engine_monitor_stop(void) {
-    if (!play) return;
+    if (!ml) return;
     pa_threaded_mainloop_lock(ml);
-    pa_stream_disconnect(play); pa_stream_unref(play); play = NULL;
+    monitor_on = false;
+    output_close_if_idle_locked();
     pa_threaded_mainloop_unlock(ml);
 }
-bool engine_monitor_running(void) { return play != NULL; }
+bool engine_monitor_running(void) { return monitor_on; }
+
+bool engine_transport_start(const char *sink, int out_ms, int prime_ms, char *err, int errlen) {
+    if (atomic_load(&transport_on)) return true;
+    if (!ensure_ctx(err, errlen)) return false;
+    pa_threaded_mainloop_lock(ml);
+    bool ok = output_open_locked(sink, out_ms, prime_ms, err, errlen);
+    if (ok) {
+        for (int t = 0; t < ENGINE_MAX_TRACKS; t++) tracks[t].pos = 0;   /* all tracks start together */
+        atomic_store(&transport_on, true);
+    }
+    pa_threaded_mainloop_unlock(ml);
+    return ok;
+}
+
+void engine_transport_stop(void) {
+    if (!ml) return;
+    pa_threaded_mainloop_lock(ml);
+    atomic_store(&transport_on, false);
+    output_close_if_idle_locked();
+    pa_threaded_mainloop_unlock(ml);
+}
+bool engine_transport_running(void) { return atomic_load(&transport_on); }
+
+static void *prev_thread(void *arg) {
+    (void)arg;
+    int err = 0;
+    OggOpusFile *of = op_open_file(prev_path, &err);
+    if (!of) return NULL;
+    static float buf[4096 * CH];
+    while (atomic_load(&prev_run)) {
+        uint64_t wr = atomic_load(&prev_wr), rd = atomic_load(&prev_rd);
+        size_t space = PREV_FRAMES - (size_t)(wr - rd);
+        if (space < 2048) { usleep(4000); continue; }
+        size_t want = space < 4096 ? space : 4096;
+        int n = op_read_float_stereo(of, buf, (int)(want * CH));
+        if (n <= 0) break;                                 /* end of the clip */
+        for (int i = 0; i < n; i++)
+            memcpy(&prev_ring[((wr + i) % PREV_FRAMES) * CH], &buf[i * CH], FRAME);
+        atomic_store(&prev_wr, wr + n);
+    }
+    op_free(of);
+    return NULL;
+}
+
+void engine_preview_stop(void) {
+    if (prev_th_on) { atomic_store(&prev_run, false); pthread_join(prev_th, NULL); prev_th_on = false; }
+    if (!ml) return;
+    pa_threaded_mainloop_lock(ml);
+    preview_on = false;
+    output_close_if_idle_locked();
+    pa_threaded_mainloop_unlock(ml);
+}
+
+/* Plays a clip from its start until engine_preview_stop() or the end of the clip. */
+bool engine_preview_start(const char *path, const char *sink, int out_ms, int prime_ms, char *err, int errlen) {
+    engine_preview_stop();
+    if (!ensure_ctx(err, errlen)) return false;
+    snprintf(prev_path, sizeof prev_path, "%s", path);
+    atomic_store(&prev_rd, 0); atomic_store(&prev_wr, 0);
+    atomic_store(&prev_run, true);
+    if (pthread_create(&prev_th, NULL, prev_thread, NULL) != 0) { snprintf(err, errlen, "Cannot start the preview"); return false; }
+    prev_th_on = true;
+    pa_threaded_mainloop_lock(ml);
+    bool ok = output_open_locked(sink, out_ms, prime_ms, err, errlen);
+    if (ok) preview_on = true;
+    pa_threaded_mainloop_unlock(ml);
+    if (!ok) engine_preview_stop();
+    return ok;
+}
+bool engine_preview_running(void) { return preview_on; }
+
+/* Hands a loop (interleaved stereo float, `frames` long) to a track; the engine takes its own copy. */
+bool engine_track_set(int idx, const float *pcm, size_t frames) {
+    if (idx < 0 || idx >= ENGINE_MAX_TRACKS) return false;
+    float *copy = NULL;
+    if (pcm && frames) {
+        copy = malloc(frames * FRAME);
+        if (!copy) return false;
+        memcpy(copy, pcm, frames * FRAME);
+    }
+    if (!ensure_ctx(NULL, 0)) { free(copy); return false; }
+    pa_threaded_mainloop_lock(ml);
+    float *old = tracks[idx].pcm;
+    tracks[idx].pcm = copy; tracks[idx].frames = copy ? frames : 0; tracks[idx].pos = 0;
+    pa_threaded_mainloop_unlock(ml);
+    free(old);
+    return true;
+}
+void engine_track_set_volume(int idx, float v) { if (idx >= 0 && idx < ENGINE_MAX_TRACKS) atomic_store(&tracks[idx].vol, v); }
+void engine_track_set_mute(int idx, bool m)    { if (idx >= 0 && idx < ENGINE_MAX_TRACKS) atomic_store(&tracks[idx].mute, m); }
 
 int engine_underruns(void) { return atomic_load(&underruns); }
 float engine_peak(void) { return atomic_exchange(&peak, 0); }
