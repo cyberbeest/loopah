@@ -13,3 +13,7 @@ sudo apt install build-essential libgtk-3-dev libpulse-dev
 make
 ./loopah
 ```
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
