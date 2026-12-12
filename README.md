@@ -2,14 +2,14 @@
 
 A loop-based music recording app for Linux. Early work in progress.
 
-Right now it passes an audio input through to an audio output (pick both devices in the window). Looping and overdubbing come next.
+Passes the input to the output (Monitor), mirrors the system mixer volumes, shows a live scrolling waveform, and records continuously: while Monitor is on, a noise gate cuts the input into timestamped Opus clips (128 kbps) in `~/Music/Loopah`. Looping and overdubbing come next.
 
 ## Build
 
 Needs a C compiler, GTK 3 and PulseAudio development headers:
 
 ```
-sudo apt install build-essential libgtk-3-dev libpulse-dev
+sudo apt install build-essential libgtk-3-dev libpulse-dev libasound2-dev libopusenc-dev
 make
 ./loopah
 ```
