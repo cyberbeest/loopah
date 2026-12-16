@@ -16,125 +16,25 @@ struct ClipTable {
     GtkListStore *store;
     GtkTreeViewColumn *play_col;
     char sel_path[512];
+    char name_for[512];                 /* the clip the name field is showing (it may differ from sel_path while you switch) */
     gboolean refreshing, detail_loading;
     GtkWidget *d_info, *d_name, *d_status, *d_bpm, *d_beats, *d_alt, *d_giver;
-    int ticks;
+    int ticks, live_ticks;
+    unsigned gen_seen;                  /* the clip store's generation at the last refresh */
+    gboolean rec_seen;
 };
 
 enum { C_LABEL, C_LEN, C_TEMPO, C_PATH, C_WHEN, C_NAME, C_SIZE, C_N };
 
 static GPtrArray *tables;                 /* every table, so a change shows up in all of them */
-static char clips_dir[512];
 static char analysing[512];               /* the clip being analysed right now */
 static char preview_path[512];
 static gboolean previewing;
 static gboolean (*pv_start)(const char *);
 static void (*pv_stop)(void);
 
-void cliptable_set_dir(const char *dir) { g_strlcpy(clips_dir, dir, sizeof clips_dir); }
+void cliptable_set_dir(const char *dir) { clipstore_set_dir(dir); }
 void cliptable_set_preview(gboolean (*start)(const char *), void (*stop)(void)) { pv_start = start; pv_stop = stop; }
-
-/* ================= clip files and their notes (<clip>.meta) ================= */
-
-static GMutex meta_lock;
-
-static char *meta_path(const char *clip) {
-    size_t n = strlen(clip);
-    return g_strdup_printf("%.*s.meta", (int)(n - 5), clip);       /* strip ".opus" */
-}
-
-ClipMeta clipmeta_read(const char *clip) {
-    ClipMeta m = { 0 };
-    GKeyFile *kf = g_key_file_new();
-    char *p = meta_path(clip);
-    g_mutex_lock(&meta_lock);
-    if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL)) {
-        char *s;
-        m.analysed = g_key_file_get_integer(kf, "analysis", "version", NULL) >= ANALYSIS_VERSION;
-        m.ok = g_key_file_get_boolean(kf, "analysis", "ok", NULL);
-        m.bpm = g_key_file_get_double(kf, "analysis", "bpm", NULL);
-        m.conf = g_key_file_get_double(kf, "analysis", "confidence", NULL);
-        m.alt = g_key_file_get_double(kf, "analysis", "alt_bpm", NULL);
-        m.onset = g_key_file_get_double(kf, "analysis", "first_onset", NULL);
-        m.user_bpm = g_key_file_get_double(kf, "clip", "bpm", NULL);
-        m.user_beats = g_key_file_get_integer(kf, "clip", "beats_per_bar", NULL);
-        if ((s = g_key_file_get_string(kf, "clip", "name", NULL))) { g_strlcpy(m.name, s, sizeof m.name); g_free(s); }
-    }
-    g_mutex_unlock(&meta_lock);
-    g_free(p); g_key_file_unref(kf);
-    return m;
-}
-
-/* Load, change, save: the file may hold the name, the analysis and the user's own tempo. */
-static void meta_update(const char *clip, void (*edit)(GKeyFile *, gconstpointer), gconstpointer arg) {
-    GKeyFile *kf = g_key_file_new();
-    char *p = meta_path(clip);
-    g_mutex_lock(&meta_lock);
-    g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL);
-    edit(kf, arg);
-    g_key_file_save_to_file(kf, p, NULL);
-    g_mutex_unlock(&meta_lock);
-    g_free(p); g_key_file_unref(kf);
-}
-
-static void edit_analysis(GKeyFile *kf, gconstpointer arg) {
-    const Analysis *a = arg;
-    g_key_file_set_integer(kf, "analysis", "version", ANALYSIS_VERSION);
-    g_key_file_set_boolean(kf, "analysis", "ok", a->ok);
-    g_key_file_set_double(kf, "analysis", "bpm", a->bpm);
-    g_key_file_set_double(kf, "analysis", "confidence", a->confidence);
-    g_key_file_set_double(kf, "analysis", "alt_bpm", a->alt_bpm);
-    g_key_file_set_double(kf, "analysis", "bpm_grid", a->bpm_grid);
-    g_key_file_set_double(kf, "analysis", "bpm_pattern", a->bpm_pattern);
-    g_key_file_set_double(kf, "analysis", "first_onset", a->first_onset_s);
-    g_key_file_set_double(kf, "analysis", "duration", a->duration_s);
-    g_key_file_set_string(kf, "analysis", "note", a->note);
-}
-static void edit_name(GKeyFile *kf, gconstpointer arg) {
-    const char *name = arg;
-    if (name[0]) g_key_file_set_string(kf, "clip", "name", name);
-    else g_key_file_remove_key(kf, "clip", "name", NULL);
-}
-typedef struct { double bpm; int beats; } UserTempo;
-static void edit_user_tempo(GKeyFile *kf, gconstpointer arg) {
-    const UserTempo *t = arg;
-    g_key_file_set_double(kf, "clip", "bpm", t->bpm);
-    g_key_file_set_integer(kf, "clip", "beats_per_bar", t->beats);
-}
-
-static double ogg_opus_seconds(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    unsigned char head[64];
-    if (fread(head, 1, 64, f) < 48 || memcmp(head, "OggS", 4) || memcmp(head + 28, "OpusHead", 8)) { fclose(f); return -1; }
-    int preskip = head[38] | (head[39] << 8);
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f), from = sz > 65536 ? sz - 65536 : 0;
-    fseek(f, from, SEEK_SET);
-    unsigned char *buf = g_malloc(sz - from);
-    size_t n = fread(buf, 1, sz - from, f);
-    fclose(f);
-    guint64 gp = 0;
-    for (long i = (long)n - 27; i >= 0; i--)
-        if (!memcmp(buf + i, "OggS", 4)) { for (int k = 7; k >= 0; k--) gp = (gp << 8) | buf[i + 6 + k]; break; }
-    g_free(buf);
-    if (gp == 0 || gp == (guint64)-1 || (long long)gp <= preskip) return -1;
-    return (double)(gp - preskip) / 48000.0;
-}
-
-static gint cmp_desc(gconstpointer a, gconstpointer b) { return strcmp(*(char *const *)b, *(char *const *)a); }
-
-static GPtrArray *list_clips(void) {                     /* file names, newest first */
-    GDir *d = g_dir_open(clips_dir, 0, NULL);
-    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
-    if (d) {
-        const char *n;
-        while ((n = g_dir_read_name(d))) if (g_str_has_suffix(n, ".opus") && strlen(n) >= 19) g_ptr_array_add(names, g_strdup(n));
-        g_dir_close(d);
-    }
-    g_ptr_array_sort(names, cmp_desc);
-    return names;
-}
 
 static void format_len(double sec, char *out, size_t sz) {
     if (sec >= 0) snprintf(out, sz, "%d:%02d", (int)sec / 60, (int)sec % 60); else out[0] = 0;
@@ -147,10 +47,10 @@ static void tempo_text(const ClipMeta *m, char *out, size_t sz) {
 }
 
 static gboolean is_being_recorded(const char *path) {     /* the newest file is the one being written */
-    GPtrArray *names = list_clips();
+    GPtrArray *names = clips_list();
     gboolean r = FALSE;
     if (recorder_recording() && names->len) {
-        char *p = g_build_filename(clips_dir, g_ptr_array_index(names, 0), NULL);
+        char *p = g_build_filename(clipstore_dir(), g_ptr_array_index(names, 0), NULL);
         r = strcmp(p, path) == 0;
         g_free(p);
     }
@@ -161,7 +61,9 @@ static gboolean is_being_recorded(const char *path) {     /* the newest file is 
 /* ================= the table ================= */
 
 void cliptable_refresh(ClipTable *t) {
-    GPtrArray *names = list_clips();
+    t->gen_seen = clipstore_generation();
+    t->rec_seen = recorder_recording();
+    GPtrArray *names = clips_list();
     char today[16];
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     strftime(today, sizeof today, "%Y-%m-%d", &tm);
@@ -175,16 +77,16 @@ void cliptable_refresh(ClipTable *t) {
         if (strncmp(n, today, 10) == 0) snprintf(short_when, sizeof short_when, "%c%c:%c%c:%c%c", n[11], n[12], n[14], n[15], n[17], n[18]);
         else snprintf(short_when, sizeof short_when, "%c%c-%c%c %c%c:%c%c", n[5], n[6], n[8], n[9], n[11], n[12], n[14], n[15]);
         snprintf(full_when, sizeof full_when, "%.10s %c%c:%c%c:%c%c", n, n[11], n[12], n[14], n[15], n[17], n[18]);
-        char *path = g_build_filename(clips_dir, n, NULL);
+        char *path = g_build_filename(clipstore_dir(), n, NULL);
         gboolean live = rec && i == 0;
-        format_len(live ? recorder_clip_seconds() : ogg_opus_seconds(path), len, sizeof len);
+        if (live) clipstore_forget(path, FALSE);               /* it is still being written: measure it afresh */
+        gint64 bytes = 0;
+        double seconds = clip_length(path, &bytes);
+        format_len(live ? recorder_clip_seconds() : seconds, len, sizeof len);
         ClipMeta m = clipmeta_read(path);
         tempo_text(&m, tempo, sizeof tempo);
-        GStatBuf st;
-        if (g_stat(path, &st) == 0) {
-            if (st.st_size >= 1048576) snprintf(size, sizeof size, "%.1f MB", st.st_size / 1048576.0);
-            else snprintf(size, sizeof size, "%ld KB", (long)(st.st_size / 1024));
-        }
+        if (bytes >= 1048576) snprintf(size, sizeof size, "%.1f MB", bytes / 1048576.0);
+        else if (bytes >= 0) snprintf(size, sizeof size, "%ld KB", (long)(bytes / 1024));
         char *label = m.name[0] ? g_strdup_printf("%s · %s", m.name, short_when) : g_strdup(short_when);
         char *esc = g_markup_escape_text(label, -1);
         char *markup = live ? g_strdup_printf("<span foreground='#d91f1f'>●</span> %s", esc) : g_strdup(esc);
@@ -218,6 +120,7 @@ static void detail_update(ClipTable *t) {
     gtk_widget_set_sensitive(t->d_beats, have);
     if (!have) {
         gtk_entry_set_text(GTK_ENTRY(t->d_name), "");
+        t->name_for[0] = 0;
         gtk_label_set_text(GTK_LABEL(t->d_info), "Select a clip to see details.");
         gtk_label_set_text(GTK_LABEL(t->d_status), "");
         if (t->d_giver) gtk_widget_set_sensitive(t->d_giver, FALSE);
@@ -227,13 +130,15 @@ static void detail_update(ClipTable *t) {
     }
     char *base = g_path_get_basename(t->sel_path);
     char len[16], info[160];
-    format_len(ogg_opus_seconds(t->sel_path), len, sizeof len);
+    format_len(clip_length(t->sel_path, NULL), len, sizeof len);
     snprintf(info, sizeof info, "%.10s %c%c:%c%c  %s", base, base[11], base[12], base[14], base[15], len);
     gtk_label_set_text(GTK_LABEL(t->d_info), info);
     g_free(base);
 
     ClipMeta m = clipmeta_read(t->sel_path);
-    if (!gtk_widget_has_focus(t->d_name)) gtk_entry_set_text(GTK_ENTRY(t->d_name), m.name);
+    if (strcmp(t->name_for, t->sel_path) != 0 || !gtk_widget_has_focus(t->d_name))   /* never overwrite what is being typed for this clip */
+        gtk_entry_set_text(GTK_ENTRY(t->d_name), m.name);
+    g_strlcpy(t->name_for, t->sel_path, sizeof t->name_for);
     gboolean recording = is_being_recorded(t->sel_path);
     char st[160];
     if (recording) snprintf(st, sizeof st, "Still recording");
@@ -275,7 +180,7 @@ static gpointer analysis_thread(gpointer arg) {
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
     Analysis a;
     analyze_clip(path, &a);
-    meta_update(path, edit_analysis, &a);
+    clipmeta_set_analysis(path, &a);
     g_idle_add(analysis_done, path);
     return NULL;
 }
@@ -286,9 +191,12 @@ static void maybe_analyse(const char *path) {
     g_thread_unref(g_thread_new("analysis", analysis_thread, g_strdup(path)));
 }
 
+static void on_name_commit(GtkWidget *w, gpointer u);
+
 static void on_selection(GtkTreeSelection *sel, gpointer u) {
     ClipTable *t = u;
     if (t->refreshing) return;
+    on_name_commit(NULL, t);                       /* a name typed for the previous clip is saved for that clip */
     GtkTreeModel *model; GtkTreeIter it;
     if (gtk_tree_selection_get_selected(sel, &model, &it)) {
         char *p = NULL;
@@ -300,15 +208,22 @@ static void on_selection(GtkTreeSelection *sel, gpointer u) {
     maybe_analyse(t->sel_path);
 }
 
+static gboolean deferred_refresh(gpointer u) {
+    (void)u;
+    refresh_all();
+    detail_update_all(NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/* Saves the name field for the clip it was showing (not necessarily the one selected now). */
 static void on_name_commit(GtkWidget *w, gpointer u) {
     ClipTable *t = u;
     (void)w;
-    if (t->detail_loading || !t->sel_path[0]) return;
+    if (t->detail_loading || !t->name_for[0]) return;
     const char *name = gtk_entry_get_text(GTK_ENTRY(t->d_name));
-    if (strcmp(name, clipmeta_read(t->sel_path).name) == 0) return;
-    meta_update(t->sel_path, edit_name, name);
-    refresh_all();
-    detail_update_all(t->sel_path);
+    if (strcmp(name, clipmeta_read(t->name_for).name) == 0) return;
+    clipmeta_set_name(t->name_for, name);
+    g_idle_add(deferred_refresh, NULL);
 }
 static gboolean on_name_focus_out(GtkWidget *w, GdkEvent *ev, gpointer u) { (void)ev; on_name_commit(w, u); return FALSE; }
 
@@ -316,8 +231,7 @@ static void on_tempo_edit(GtkWidget *w, gpointer u) {
     ClipTable *t = u;
     (void)w;
     if (t->detail_loading || !t->sel_path[0]) return;
-    UserTempo ut = { gtk_spin_button_get_value(GTK_SPIN_BUTTON(t->d_bpm)), gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(t->d_beats)) };
-    meta_update(t->sel_path, edit_user_tempo, &ut);
+    clipmeta_set_user_tempo(t->sel_path, gtk_spin_button_get_value(GTK_SPIN_BUTTON(t->d_bpm)), gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(t->d_beats)));
     refresh_all();
 }
 
@@ -485,7 +399,13 @@ ClipTable *cliptable_new(const ClipTableConfig *cfg) {
 
 GtkWidget *cliptable_widget(ClipTable *t) { return t->root; }
 
+/* Called every 33 ms. The table is rebuilt only when something changed: a clip appeared or was edited
+ * (the clip store's generation), recording started or stopped, or, while recording, now and then so
+ * that the length of the clip being recorded keeps counting. */
 void cliptable_tick(ClipTable *t) {
-    if (++t->ticks % (t->cfg.refresh_ticks > 0 ? t->cfg.refresh_ticks : 30) == 0 && gtk_widget_get_mapped(t->view))
-        cliptable_refresh(t);
+    if (!gtk_widget_get_mapped(t->view)) return;
+    t->ticks++;
+    gboolean rec = recorder_recording();
+    if (rec != t->rec_seen || (t->ticks % 15 == 0 && clipstore_generation() != t->gen_seen)) { cliptable_refresh(t); t->live_ticks = 0; return; }
+    if (rec && ++t->live_ticks >= (t->cfg.refresh_ticks > 0 ? t->cfg.refresh_ticks : 30)) { t->live_ticks = 0; cliptable_refresh(t); }
 }

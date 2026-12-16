@@ -1,3 +1,8 @@
 loopah
 *.o
 analyze
+tests/test_engine_rounds
+tests/test_sessionlog
+tests/test_recorder
+tests/test_analyze
+tests/test_clipstore

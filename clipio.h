@@ -6,4 +6,5 @@
  * buffer (free it) and sets *frames, or NULL on failure. A region that runs past
  * the end of the clip is returned shorter. */
 float *clip_load_region(const char *path, double start_s, double len_s, size_t *frames);
+double clip_duration_s(const char *path);           /* seconds, or -1 */
 #endif

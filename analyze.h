@@ -24,5 +24,5 @@ typedef struct {
  * minute of audio on a slow machine); call from a background thread. */
 bool analyze_clip(const char *path, Analysis *out);
 
-#define ANALYSIS_VERSION 2
+#define ANALYSIS_VERSION 3
 #endif

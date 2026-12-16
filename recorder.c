@@ -24,8 +24,6 @@
 #define IN_RING (RATE * 4)
 #define DELAY_RING (RATE * 24)
 #define BITRATE 128000
-#define PRE_S 3.0                       /* audio kept before the first sound */
-#define TAIL_S 1.5                      /* audio kept after the last sound */
 #define MIN_ACTIVE_S 1.0                /* shorter takes (bumps, clicks) are dropped */
 #define MAX_CLIP_S (30 * 60)            /* long takes are split into files */
 #define ABS_MIN_DB -66.0f               /* never open below this, however quiet the room */
@@ -37,22 +35,40 @@ static _Atomic bool running;
 static pthread_t th;
 static bool th_started;
 static char outdir[512];
+static void (*clip_hook)(const char *, int64_t, double);
+
+/* Time anchors: for every pushed chunk, the monotonic time at which its first frame
+ * reached the microphone. They turn a frame index into a time, which is how a clip
+ * learns the exact moment it started. */
+#define ANCHORS 4096
+static int64_t anc_t[ANCHORS];
+static uint64_t anc_f[ANCHORS];
+static _Atomic uint64_t anc_n;
+
+void recorder_set_clip_hook(void (*hook)(const char *, int64_t, double)) { clip_hook = hook; }
 
 static _Atomic float p_sens = 12.0f, p_silence = 4.0f;
+static _Atomic float p_pre = 0.5f, p_tail = 0.75f;      /* audio kept before the first sound / after the last one, in seconds */
 static _Atomic float st_floor = -90.0f, st_open = ABS_MIN_DB;
 static _Atomic bool st_rec;
 static _Atomic float st_clip_s;
 
-void recorder_set_params(float sens, float silence) { atomic_store(&p_sens, sens); atomic_store(&p_silence, silence); }
+void recorder_set_params(float sens, float silence, float pre_s, float tail_s) {
+    atomic_store(&p_sens, sens); atomic_store(&p_silence, silence);
+    atomic_store(&p_pre, pre_s); atomic_store(&p_tail, tail_s);
+}
 float recorder_clip_seconds(void) { return atomic_load(&st_clip_s); }
 bool recorder_recording(void) { return atomic_load(&st_rec); }
 float recorder_floor_db(void) { return atomic_load(&st_floor); }
 float recorder_open_db(void) { return atomic_load(&st_open); }
 
-void recorder_push(const float *in, int frames) {
+void recorder_push(const float *in, int frames, int64_t first_us) {
     if (!atomic_load(&running)) return;
     uint64_t wr = atomic_load(&in_wr), rd = atomic_load(&in_rd);
     if (wr - rd + (uint64_t)frames > IN_RING) return;      /* thread is behind: drop rather than block */
+    uint64_t an = atomic_load(&anc_n);
+    anc_t[an % ANCHORS] = first_us; anc_f[an % ANCHORS] = wr;
+    atomic_store(&anc_n, an + 1);
     for (int i = 0; i < frames; i++)
         memcpy(&inbuf[((wr + i) % IN_RING) * CH], &in[i * CH], sizeof(float) * CH);
     atomic_store(&in_wr, wr + frames);
@@ -73,6 +89,7 @@ typedef struct {
     OggOpusComments *com;
     char path[640];
     uint64_t enc_pos, clip_start, first_active, last_active;
+    int64_t start_us;                   /* when the clip's first frame reached the microphone */
 } Rec;
 
 static void feed(Rec *r, uint64_t upto) {          /* encode frames [enc_pos, upto) */
@@ -110,6 +127,12 @@ static bool clip_open(Rec *r, uint64_t start) {
     ope_encoder_ctl(r->enc, OPUS_SET_VBR(1));
     ope_encoder_ctl(r->enc, OPUS_SET_COMPLEXITY(6));
     r->enc_pos = r->clip_start = start;
+    r->start_us = 0;
+    uint64_t an = atomic_load(&anc_n);
+    for (uint64_t i = 0; i < an && i < ANCHORS; i++) {         /* newest anchor at or before the clip's first frame */
+        uint64_t k = (an - 1 - i) % ANCHORS;
+        if (anc_f[k] <= start) { r->start_us = anc_t[k] + (int64_t)((start - anc_f[k]) * 1000000.0 / RATE); break; }
+    }
     atomic_store(&st_rec, true);
     return true;
 }
@@ -121,6 +144,7 @@ static void clip_close(Rec *r, bool discard) {
     ope_comments_destroy(r->com);
     r->enc = NULL; r->com = NULL;
     if (discard) remove(r->path);
+    else if (clip_hook && r->start_us) clip_hook(r->path, r->start_us, (double)(r->enc_pos - r->clip_start) / RATE);
     atomic_store(&st_rec, false);
 }
 
@@ -164,7 +188,7 @@ static void *run(void *arg) {
         atomic_store(&st_floor, floor_db);
         atomic_store(&st_open, open_thr);
 
-        uint64_t pre = (uint64_t)(PRE_S * RATE), tail = (uint64_t)(TAIL_S * RATE);
+        uint64_t pre = (uint64_t)(atomic_load(&p_pre) * RATE), tail = (uint64_t)(atomic_load(&p_tail) * RATE);
         uint64_t hold = (uint64_t)(silence * RATE);
         uint64_t hold_minus_tail = hold > tail ? hold - tail : 0;
         uint64_t lag = pre > hold_minus_tail ? pre : hold_minus_tail;   /* encoder runs this far behind live */
@@ -210,7 +234,7 @@ bool recorder_start(const char *dir) {
     if (th_started) return true;
     snprintf(outdir, sizeof outdir, "%s", dir);
     mkdir_p(outdir);
-    atomic_store(&in_wr, 0); atomic_store(&in_rd, 0);
+    atomic_store(&in_wr, 0); atomic_store(&in_rd, 0); atomic_store(&anc_n, 0);
     atomic_store(&running, true);
     if (pthread_create(&th, NULL, run, NULL) != 0) { atomic_store(&running, false); return false; }
     th_started = true;

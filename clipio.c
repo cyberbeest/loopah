@@ -21,3 +21,12 @@ float *clip_load_region(const char *path, double start_s, double len_s, size_t *
     *frames = got;
     return out;
 }
+
+double clip_duration_s(const char *path) {
+    int err = 0;
+    OggOpusFile *of = op_open_file(path, &err);
+    if (!of) return -1;
+    ogg_int64_t n = op_pcm_total(of, -1);
+    op_free(of);
+    return n > 0 ? (double)n / 48000.0 : -1;
+}

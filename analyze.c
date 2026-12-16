@@ -28,8 +28,6 @@
 #define MIN_SECONDS 5.0
 #define PRIOR_BPM 100.0                 /* centre of the everyday-tempo preference */
 #define PRIOR_WIDTH 1.0                 /* in octaves */
-#define CONF_Z0 3.0
-#define CONF_Z_SPAN 5.0
 
 static void fft(double *re, double *im, int n) {
     for (int i = 1, j = 0; i < n; i++) {
@@ -354,8 +352,8 @@ bool analyze_clip(const char *path, Analysis *o) {
 
     /* Confidence. Measured on synthetic riffs of known tempo: when both estimators agree the answer is
      * right about two times in three; when they differ by exactly 2:1 estimator A is usually right; any
-     * other disagreement is closer to a coin flip. A clear winner (z) adds a little. */
-    double c_z = clamp01((o->z - CONF_Z0) / CONF_Z_SPAN);
+     * other disagreement is closer to a coin flip. A clear winner (z) is needed for the full value. */
+    double zf = clamp01((o->z - 0.8) / 1.4);            /* a clear winner among all candidates; noise-like clips have z below 1 */
     double hi = fmax(a.bpm, b.bpm), lo = fmin(a.bpm, b.bpm);
     int octave = a.ok && b.ok && lo > 0 && fabs(hi / lo - 2.0) < 0.1;
     double base;
@@ -363,7 +361,7 @@ bool analyze_clip(const char *path, Analysis *o) {
     else if (o->agree < 0.06) base = 0.72;
     else if (octave) base = 0.62;
     else base = 0.30;
-    o->confidence = base * (0.8 + 0.2 * c_z);
+    o->confidence = base * (0.4 + 0.6 * zf);
     o->alt_bpm = (a.ok && b.ok && o->agree >= 0.06) ? b.bpm : 0;
     o->ok = true;
     return true;
